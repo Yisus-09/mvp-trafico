@@ -16,6 +16,10 @@ if SEED:
 
 ROADS = {"Av. Amazonas": "AMZ", "Av. 10 de Agosto": "DAG", "Av. Naciones Unidas": "NNU"}
 
+# progreso de la corrida actual (lo lee el panel en la nube)
+STATUS = {"running": False, "generated": 0, "t0": 0.0, "duration": 0.0, "sensors": 0,
+          "interval": 0.0, "p_cong": 0.0, "p_acc": 0.0}
+
 
 def retry(fn, what):
     for _ in range(30):
@@ -60,14 +64,19 @@ def step(s):
             round(clamp(random.gauss(45, 5), 30, 60), 1))
 
 
-def main(sensors_per_road=None, interval=None, duration=None, seed=None):
-    global SENSORS_PER_ROAD, INTERVAL, DURATION
+def main(sensors_per_road=None, interval=None, duration=None, seed=None,
+         p_cong=None, p_acc=None):
+    global SENSORS_PER_ROAD, INTERVAL, DURATION, P_CONG, P_ACC
     if sensors_per_road:
         SENSORS_PER_ROAD = int(sensors_per_road)
     if interval:
         INTERVAL = float(interval)
     if duration:
         DURATION = float(duration)
+    if p_cong is not None:
+        P_CONG = float(p_cong)
+    if p_acc is not None:
+        P_ACC = float(p_acc)
     if seed not in (None, ""):
         random.seed(int(seed))
     sensors = make_sensors()
@@ -82,6 +91,8 @@ def main(sensors_per_road=None, interval=None, duration=None, seed=None):
     t0 = time.time()
     next_tick = t0
     generated = dups = 0
+    STATUS.update(running=True, generated=0, t0=t0, duration=DURATION, sensors=len(sensors),
+                  interval=INTERVAL, p_cong=P_CONG, p_acc=P_ACC)
     print(f"{len(sensors)} sensores, intervalo {INTERVAL}s, duracion {DURATION}s")
     while time.time() - t0 < DURATION:
         for s in sensors:
@@ -92,12 +103,14 @@ def main(sensors_per_road=None, interval=None, duration=None, seed=None):
             body = json.dumps(ev)
             ch.basic_publish("", QUEUE, body, props)
             generated += 1
+            STATUS["generated"] = generated
             if random.random() < DUP_PROB:  # duplicado a proposito
                 ch.basic_publish("", QUEUE, body, props)
                 dups += 1
         next_tick += INTERVAL
         time.sleep(max(0, next_tick - time.time()))
     finished = datetime.now(timezone.utc)
+    STATUS["running"] = False
     conn.close()
 
     def save():

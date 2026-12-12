@@ -11,10 +11,10 @@ Variables: DATABASE_URL, RABBIT_URL, NUM_WORKERS (3), PORT, WORK_MS, PREFETCH.
 """
 import os, sys, socket, subprocess, threading, time, random
 import multiprocessing as mp
-from flask import redirect, request, Response
+from flask import request, Response, jsonify
 
-from common import pg_connect
-from dashboard import app, render_index
+from common import pg_connect, rabbit_connect
+from dashboard import app, CONTROLS, QUEUE
 import worker
 import simulator
 
@@ -71,74 +71,135 @@ def set_workers(n):
     return n
 
 
+_dead = []               # workers eliminados por una falla simulada (para mostrarlos)
+_sim_info = {"kill_at": 0}
+
+
 def pool_info():
     with _pool_lock:
-        alive = [(w, p.pid) for w, p in _procs.items() if p.is_alive()]
-    return {"configured": len(_procs), "alive": alive, "cpus": os.cpu_count(), "max": MAX_WORKERS}
+        alive = [{"id": w, "pid": p.pid} for w, p in _procs.items() if p.is_alive()]
+    return {"configured": len(_procs), "alive": alive, "dead": list(_dead), "max": MAX_WORKERS}
 
 
-def run_sim(sensors, interval, duration, seed):
+def kill_one():
+    """Prueba de tolerancia: mata un worker al azar sin aviso (como docker kill)."""
+    with _pool_lock:
+        vivos = [p for p in _procs.values() if p.is_alive()]
+        if not vivos:
+            return None
+        p = random.choice(vivos)
+        p.kill()
+        _dead.append(p.name)
+        print(f"[pool] FALLA simulada: {p.name} (pid {p.pid}) eliminado", flush=True)
+        return p.name
+
+
+def sim_info():
+    st = simulator.STATUS
+    running = _sim_lock.locked()
+    return {"running": running, "generated": st["generated"], "sensors": st["sensors"],
+            "interval": st["interval"] or 1, "duration": st["duration"] or 1,
+            "elapsed": (time.time() - st["t0"]) if running and st["t0"] else 0,
+            "kill_at": _sim_info["kill_at"] if running else 0}
+
+
+def run_sim(sensors, interval, duration, seed, p_cong, p_acc, kill_at):
     try:
-        simulator.main(sensors, interval, duration, seed)
+        if kill_at:
+            def killer():
+                t0 = time.time()
+                while _sim_lock.locked() and time.time() - t0 < kill_at:
+                    time.sleep(0.2)
+                if _sim_lock.locked():
+                    kill_one()
+            threading.Thread(target=killer, daemon=True).start()
+        simulator.main(sensors, interval, duration, seed, p_cong, p_acc)
     except BaseException as ex:
         print("simulador fallo:", repr(ex), flush=True)
     finally:
+        simulator.STATUS["running"] = False
         _sim_lock.release()
 
 
-def home():
-    return render_index(controls=True, sim_running=_sim_lock.locked(), pool=pool_info())
+CONTROLS["enabled"] = True
+CONTROLS["extra"] = lambda: {"sim": sim_info(), "pool": pool_info()}
 
 
-app.view_functions["index"] = home  # en la nube, "/" muestra tambien los controles
+def num(f, key, default, lo, hi, cast=float):
+    try:
+        v = cast(f.get(key, default) or default)
+    except (TypeError, ValueError):
+        v = default
+    return min(max(v, lo), hi)
 
 
 @app.route("/simular", methods=["POST"])
 def simular():
-    if _sim_lock.acquire(blocking=False):
-        f = request.form
-        sensors = min(max(int(f.get("sensors", 5) or 5), 1), 40)
-        interval = min(max(float(f.get("interval", 1) or 1), 0.2), 10)
-        duration = min(max(float(f.get("duration", 60) or 60), 5), 300)
-        threading.Thread(target=run_sim, args=(sensors, interval, duration, f.get("seed")),
-                         daemon=True).start()
-    return redirect("/")
+    if not _sim_lock.acquire(blocking=False):
+        return jsonify(msg="Ya hay una simulacion en curso.")
+    f = request.form
+    sensors = num(f, "sensors", 5, 1, 40, int)
+    interval = num(f, "interval", 1.0, 0.2, 10)
+    duration = num(f, "duration", 60, 5, 300)
+    p_cong = num(f, "p_cong", 0.01, 0, 0.5)
+    p_acc = num(f, "p_acc", 0.003, 0, 0.2)
+    kill_at = num(f, "kill_at", 0, 0, 300)
+    if f.get("workers"):
+        set_workers(num(f, "workers", NUM_WORKERS, 1, MAX_WORKERS, int))
+    _sim_info["kill_at"] = kill_at
+    simulator.STATUS.update(running=True, generated=0, t0=time.time(), duration=duration,
+                            sensors=sensors * 3, interval=interval)
+    threading.Thread(target=run_sim, daemon=True,
+                     args=(sensors, interval, duration, f.get("seed"), p_cong, p_acc, kill_at)).start()
+    return jsonify(msg=f"Simulacion iniciada: {sensors * 3} nodos, {duration:.0f} s.")
 
 
 @app.route("/workers", methods=["POST"])
 def workers():
-    set_workers(request.form.get("n", NUM_WORKERS))
-    return redirect("/")
+    n = set_workers(num(request.form, "n", NUM_WORKERS, 1, MAX_WORKERS, int))
+    _dead.clear()
+    return jsonify(msg=f"Workers activos: {n}.")
 
 
 @app.route("/falla", methods=["POST"])
 def falla():
-    """Prueba de tolerancia: mata un worker al azar sin aviso (como docker kill)."""
-    with _pool_lock:
-        vivos = [p for p in _procs.values() if p.is_alive()]
-        if vivos:
-            p = random.choice(vivos)
-            p.kill()
-            print(f"[pool] FALLA simulada: {p.name} (pid {p.pid}) eliminado", flush=True)
-    return redirect("/")
+    name = kill_one()
+    return jsonify(msg=f"Falla simulada: {name} eliminado. Sus eventos sin confirmar vuelven a la cola."
+                   if name else "No hay workers vivos.")
 
 
 @app.route("/reset", methods=["POST"])
 def reset():
     if _sim_lock.locked():          # no borrar datos con una simulacion en curso
-        return redirect("/")
+        return jsonify(msg="Espera a que termine la simulacion.")
+    try:                            # vaciar eventos atrasados para no mezclar corridas
+        conn = rabbit_connect()
+        conn.channel().queue_purge(QUEUE)
+        conn.close()
+    except Exception as ex:
+        print("no se pudo vaciar la cola:", ex, flush=True)
     conn = pg_connect()
     with conn, conn.cursor() as cur:
         cur.execute("TRUNCATE alerts, results, events, sim_runs RESTART IDENTITY CASCADE")
     conn.close()
-    return redirect("/")
+    _dead.clear()
+    return jsonify(msg="Datos reiniciados y cola vaciada.")
+
+
+def _metrics_text():
+    out = subprocess.run([sys.executable, os.path.join(HERE, "metrics.py")], cwd=HERE,
+                         capture_output=True, text=True, timeout=60)
+    return out.stdout + out.stderr
+
+
+@app.route("/api/metricas")
+def api_metricas():
+    return Response(_metrics_text(), mimetype="text/plain; charset=utf-8")
 
 
 @app.route("/metricas")
 def metricas():
-    out = subprocess.run([sys.executable, os.path.join(HERE, "metrics.py")], cwd=HERE,
-                         capture_output=True, text=True, timeout=60)
-    body = (out.stdout + out.stderr).replace("&", "&amp;").replace("<", "&lt;")
+    body = _metrics_text().replace("&", "&amp;").replace("<", "&lt;")
     return Response(f"""<!doctype html><meta charset="utf-8"><title>Metricas</title>
 <body style="font-family:system-ui;margin:24px"><h1 style="font-size:20px">Metricas de la ultima corrida</h1>
 <pre style="background:#fff;padding:16px;border:1px solid #ddd">{body}</pre><a href="/">Volver al panel</a>""",
