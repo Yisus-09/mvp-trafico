@@ -125,6 +125,8 @@ def falla():
 
 @app.route("/reset", methods=["POST"])
 def reset():
+    if _sim_lock.locked():          # no borrar datos con una simulacion en curso
+        return redirect("/")
     conn = pg_connect()
     with conn, conn.cursor() as cur:
         cur.execute("TRUNCATE alerts, results, events, sim_runs RESTART IDENTITY CASCADE")
